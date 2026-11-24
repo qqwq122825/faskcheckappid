@@ -372,10 +372,17 @@ class Supervisor:
         self.proxies.release(item['lease'], valid=not lease_failed)
         retryable = result.get('status') == 'error' and result.get('kind') in (
             'network', 'tls', 'timeout', 'server')
+        # complete 阶段的 5xx 是 Apple 前置层未受理（Server: Apple 的通用 503 页，
+        # 没有 Retry-After；实测换一条出口重投 7/7 恢复）。重投时 dispatch 会重新
+        # 取租约，等于换出口再提交一次未被受理的证明；complete 的超时/网络失败
+        # 仍不重投，避免重复提交可能已被受理的密码证明。
+        complete_unserved = (result.get('stage') == 'complete'
+                             and result.get('kind') == 'server')
         if result.get('kind') == 'ratelimit' or result.get('http') == 429:
             self.finish(job, result)
             self.request_stop('authentication_ratelimit')
-        elif (retryable and result.get('stage') in ('init', 'anisette_refresh')
+        elif (retryable and (result.get('stage') in ('init', 'anisette_refresh')
+                             or complete_unserved)
               and job.attempt < self.settings.max_attempts and not self.stop.is_set()):
             job.ready_at = time.monotonic()+1
             self.pending.append(job)

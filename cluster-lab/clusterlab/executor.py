@@ -931,6 +931,24 @@ def _split_account(line):
     return line.strip(), ''
 
 
+def _input_problem(account, password):
+    """返回输入行的格式问题；None 表示可以提交认证。
+
+    三横线的 `邮箱---密码` 会被 _split_account 读成"整行账号 + 空密码"，
+    提交后 Apple 在 init 阶段回 -20970（Your account information was
+    entered incorrectly），面板显示"已失效"，看起来像账号失效，实际一行
+    请求都没到 SRP 阶段。这里提前拦下，不消耗设备与出口。
+    只拦"整行账号里还留着分隔符"这一种特征，其它输入照原样提交。
+    """
+    if '---' in account and not password:
+        return 'three dashes instead of four: the whole line was read as account'
+    if any(ord(character) < 32 for character in account + password):
+        return 'control character in account line'
+    if len(account) > 4096 or len(password) > 4096:
+        return 'field too long'
+    return None
+
+
 def _bump_usage(device_root, counts):
     """每个工作包合并写一次设备计数，并用进程锁防止覆盖。"""
     if not device_root or not counts:
@@ -979,9 +997,16 @@ def record_device_registration(device_root, slot, proxy, model=''):
 
 
 def execute_auth_unit(directory, descriptor, stop, proxy_pool=None):
-    """真实认证执行入口：任何异常都落成 done.json，避免节点只看到"进程退出"。"""
+    """真实认证执行入口：任何异常都落成 done.json，避免节点只看到"进程退出"。
+
+    device_mode=lease 走设备租约池（独占/次数上限/池空自注册/完成即回收）；
+    默认仍走旧的按槽位预分配实现，便于对照与回滚。
+    """
     try:
-        _execute_auth_unit(directory, descriptor, stop, proxy_pool=proxy_pool)
+        if (descriptor.get('device_mode') or 'slot') == 'lease':
+            _execute_auth_unit_lease(directory, descriptor, stop, proxy_pool=proxy_pool)
+        else:
+            _execute_auth_unit(directory, descriptor, stop, proxy_pool=proxy_pool)
     except Exception as exc:                                       # noqa: BLE001
         atomic_json(Path(directory) / 'done.json',
                     {'ok': False, 'processed': 0,
@@ -1134,6 +1159,12 @@ def _execute_auth_unit(directory, descriptor, stop, proxy_pool=None):
         if not line.strip():
             return row, line, {'status': 'undetermined', 'kind': 'blank_record',
                                'slot': slot_id, 'device_key': account_prefix, 'elapsed': 0}
+        problem = _input_problem(account, password)
+        if problem:
+            # 输入格式问题不是 Apple 的答复，不能落成 -20970 那种"已失效"。
+            return row, line, {'status': 'undetermined', 'kind': 'format_error',
+                               'stage': 'input', 'http': None, 'detail': problem,
+                               'slot': slot_id, 'device_key': account_prefix, 'elapsed': 0}
         identity = identities.get(slot_id)
         result = None
         previous_proxy = {'endpoint': '', 'host': '', 'port': None}
@@ -1281,6 +1312,9 @@ def _execute_auth_unit(directory, descriptor, stop, proxy_pool=None):
                 account, password = _split_account(line)
                 device = result.get('slot') or slot_ids[(row - first_row) % len(slot_ids)]
                 business_code = result.get('apple_ec')
+                if business_code is None and result.get('kind') == 'format_error':
+                    # 面板"结果码"直接显示 format_error，避免和 Apple 的 -20970 混淆。
+                    business_code = 'format_error'
                 if business_code is None:
                     business_code = (result.get('detail') or result.get('kind') or '')[:180]
                 record = {'row': row, 'account': account, 'password': password, 'status': status,
@@ -1323,3 +1357,218 @@ def _execute_auth_unit(directory, descriptor, stop, proxy_pool=None):
         _write_proxy_debug(debug_path, 'worker_stop', ok=True, processed=processed,
                            counts=dict(counters), pool=_proxy_pool_snapshot(proxy_pool),
                            exit_ip_probe=exit_ip_debug.snapshot())
+
+
+def _execute_auth_unit_lease(directory, descriptor, stop, proxy_pool=None):
+    """设备租约池版认证执行器。
+
+    与旧实现的四点差别（其余口径保持不变）：
+      1. 设备独占：一个线程借用一台设备，验证结束才归还，池内带时间戳；
+      2. 次数上限：一台设备用满 device_use_limit（默认 9）次即丢弃、释放槽位；
+      3. 池空自注册：取设备的线程发现没有可用设备就自己注册一台，注册完直接自用；
+      4. 完成即回收（FIRST_COMPLETED），不做按提交顺序的队头等待；
+         代理池空只退避等待，不再落成"一条请求都没发"的失败结果。
+    """
+    from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait as wait_first
+    from collections import Counter
+
+    directory = Path(directory)
+    started = time.time()
+    output_path = directory / 'results.jsonl'
+    DevicePool, gsa_check, result_bucket = _load_fastcheck()
+    from fastcheck.device_lease import DeviceLeasePool
+    from fastcheck.workers import device_profile
+
+    origin = descriptor.get('origin') or 'https://new.ani.sidestore.io'
+    device_root = descriptor.get('device_root')
+    threads = max(1, int(descriptor.get('threads') or 1))
+    rows = int(descriptor.get('rows') or 0)
+    first_row = int(descriptor.get('first_row') or 1)
+    timeout = float(descriptor.get('timeout') or 20)
+    retries = max(0, int(descriptor.get('retries') or 0))
+    fixed_proxy = descriptor.get('proxy')
+    # 池容量默认跟随线程数：一台设备同一时刻只服务一个线程，容量小于线程数
+    # 时吞吐天花板就是 容量/单条耗时，与线程数无关。
+    capacity = int(descriptor.get('device_pool_capacity')
+                   or descriptor.get('device_capacity') or threads)
+    capacity = max(1, min(capacity, 4096))
+    use_limit = max(1, int(descriptor.get('device_use_limit') or 9))
+    cooldown = max(0.0, float(descriptor.get('device_cooldown') or 0.0))
+    warmup = int(descriptor.get('device_warmup') or min(capacity, max(2, threads // 8)))
+    device_wait = float(descriptor.get('device_wait') or 60.0)
+    proxy_wait = float(descriptor.get('proxy_wait') or 3.0)
+
+    pool = DevicePool(device_root, origin, max_devices=capacity)
+    counters = Counter()
+    processed = 0
+    last_progress = time.monotonic()
+
+    def register_slot(slot):
+        """注册一台设备：拿一条临时出口做 anisette 往返，完事立刻还回去。"""
+        lease = proxy_pool.acquire(wait=10.0) if proxy_pool is not None else None
+        proxy = lease[0] if lease is not None else fixed_proxy
+        if descriptor.get('proxy_api') and not proxy:
+            raise RuntimeError('proxy pool empty during device registration')
+        try:
+            info = pool.info(timeout, proxy=proxy, provider_direct=True)
+            profile = device_profile(pool, slot)
+            info = dict(info, client_info=profile['client_info'],
+                        user_agent=profile['user_agent'])
+            ready = pool.inspect(slot)['state'] == 'ready'
+            identity = pool.fetch_headers(slot, info, max(timeout, 40), registered=ready,
+                                          proxy=proxy, provider_direct=True)
+            if not ready and pool.inspect(slot)['state'] == 'ready':
+                record_device_registration(device_root, slot, proxy, profile.get('model', ''))
+            return identity
+        finally:
+            if proxy_pool is not None and lease is not None:
+                proxy_pool.release(lease, healthy=True)
+
+    leases = DeviceLeasePool(capacity=capacity, register=register_slot, use_limit=use_limit,
+                             cooldown=cooldown, warmup=warmup, log=None)
+    leases.start()
+
+    def acquire_proxy():
+        if proxy_pool is not None:
+            lease = proxy_pool.acquire(wait=proxy_wait)
+            return (lease[0] if lease is not None else None), lease
+        return fixed_proxy, None
+
+    def transport_ok(result):
+        """只有"压根没拿到响应"才算出口坏；业务码(4xx/3xx)不动出口。"""
+        try:
+            http = int(result.get('http'))
+        except (TypeError, ValueError):
+            return False
+        return http not in (0, None)
+
+    def one(row, index, line):
+        account, password = _split_account(line)
+        account_started = time.time()
+        if stop.is_set():
+            return row, line, {'status': 'unknown', 'kind': 'stopped'}
+        if not line.strip():
+            return row, line, {'status': 'undetermined', 'kind': 'blank_record', 'elapsed': 0}
+        problem = _input_problem(account, password)
+        if problem:
+            return row, line, {'status': 'undetermined', 'kind': 'format_error',
+                               'stage': 'input', 'http': None, 'detail': problem, 'elapsed': 0}
+        slot, identity = leases.acquire(wait=device_wait)
+        if slot is None:
+            return row, line, {'status': 'error', 'kind': 'device', 'http': 0,
+                               'stage': 'device_lease', 'detail': '设备池无可用设备',
+                               'elapsed': round(time.time() - account_started, 2)}
+        result = None
+        attempt = 0
+        verifications = 0
+        try:
+            while not stop.is_set():
+                proxy, lease = acquire_proxy()
+                if descriptor.get('proxy_api') and not proxy:
+                    # 空池不是结论：退避后重新取，既不算 attempt 也不落盘
+                    if stop.wait(0.05):
+                        break
+                    continue
+                try:
+                    result = gsa_check(account, password, proxy, timeout=timeout,
+                                       retries=0, cancel=stop.is_set, identity=identity)
+                except Exception as exc:                           # noqa: BLE001
+                    result = {'status': 'error', 'kind': type(exc).__name__, 'http': 0,
+                              'stage': 'init', 'detail': str(exc)[:180]}
+                finally:
+                    if lease is not None:
+                        proxy_pool.release(lease, healthy=transport_ok(result or {}))
+                attempt += 1
+                verifications += 1
+                if not retryable_transport(result) or attempt > retries:
+                    break
+            if result is None:
+                result = {'status': 'unknown', 'kind': 'stopped'}
+        finally:
+            # 还设备：第 use_limit 次由池自己丢弃，否则带时间戳回池
+            leases.release(slot, ok=bool(result))
+
+        result['elapsed'] = round(time.time() - account_started, 2)
+        result['slot'] = slot
+        result['_proxy_retries'] = max(0, attempt - 1)
+        return row, line, result
+
+    def retryable_transport(result):
+        try:
+            http = int(result.get('http'))
+        except (TypeError, ValueError):
+            http = None
+        return http in (0, 503)
+
+    def flush(result_rows, output, digest, usage):
+        for row, line, result in result_rows:
+            account, password = _split_account(line)
+            status = result_bucket(result) if result.get('status') not in (
+                'unknown', 'error') else (result.get('kind') or 'error')
+            business_code = result.get('apple_ec')
+            if business_code is None:
+                business_code = (result.get('detail') or result.get('kind') or '')[:180]
+            raw = line.encode('utf-8')
+            record = {'row': row, 'account': account, 'password': password, 'status': status,
+                      'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
+                      'stage': result.get('stage') or '', 'http': result.get('http'),
+                      'code': str(business_code)[:180], 'protocol': 'GSA',
+                      'device': result.get('slot') or 0, 'device_key': '',
+                      'device_label': '', 'elapsed': result.get('elapsed'),
+                      'attempts': int(result.get('_proxy_retries') or 0)}
+            encoded = (json.dumps(record, separators=(',', ':')) + '\n').encode()
+            output.write(encoded)
+            digest.update(encoded)
+            usage[record['device']] += 1
+            counters[status] += 1
+        return len(result_rows)
+
+    output_digest = hashlib.sha256()
+    usage_counts = Counter()
+    exhausted = False
+    index = 0
+    try:
+        with (directory / 'input.part').open('r', encoding='utf-8', errors='replace') as source, \
+                output_path.open('wb') as output:
+            output_path.chmod(0o600)
+            with ThreadPoolExecutor(max_workers=threads) as workers_pool:
+                inflight = set()
+                while not stop.is_set() and (not exhausted or inflight):
+                    while not exhausted and len(inflight) < threads * 2 and index < rows:
+                        line = source.readline()
+                        if line == '':
+                            exhausted = True
+                            break
+                        inflight.add(workers_pool.submit(one, first_row + index, index,
+                                                         line.rstrip('\r\n')))
+                        index += 1
+                    if not inflight:
+                        break
+                    finished, inflight = wait_first(inflight, timeout=0.5,
+                                                    return_when=FIRST_COMPLETED)
+                    if not finished:
+                        continue
+                    batch = [fut.result() for fut in finished]
+                    processed += flush(batch, output, output_digest, usage_counts)
+                    now = time.monotonic()
+                    if now - last_progress >= 0.25:
+                        output.flush()
+                        atomic_json(directory / 'progress.json',
+                                    {'processed': processed, 'started': started,
+                                     'counts': dict(counters),
+                                     'devices': leases.snapshot()})
+                        last_progress = now
+    finally:
+        leases.stop()
+
+    if processed != rows:
+        raise ValueError('输入条数和工作包描述不一致')
+    _bump_usage(device_root, usage_counts)
+    atomic_json(directory / 'progress.json',
+                {'processed': processed, 'started': started, 'counts': dict(counters),
+                 'devices': leases.snapshot()})
+    atomic_json(directory / 'done.json',
+                {'ok': True, 'processed': processed, 'counts': dict(counters),
+                 'checksum': output_digest.hexdigest(), 'elapsed': time.time() - started,
+                 'devices': leases.snapshot(),
+                 'device_mode': 'lease', 'capacity': capacity, 'use_limit': use_limit})
