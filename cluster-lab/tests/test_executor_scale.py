@@ -226,10 +226,13 @@ class ExecutorScaleTests(unittest.TestCase):
             for name, endpoint in checked:
                 by_thread.setdefault(name, set()).add(endpoint)
             self.assertEqual(len(by_thread), 4)
+            self.assertTrue(all(len(endpoints) == 1
+                                for endpoints in by_thread.values()), by_thread)
             endpoint_counts = {}
             for _name, endpoint in checked:
                 endpoint_counts[endpoint] = endpoint_counts.get(endpoint, 0) + 1
-            self.assertEqual(sorted(endpoint_counts.values()), [2, 2, 2, 2])
+            self.assertEqual(len(endpoint_counts), 4)
+            self.assertEqual(sum(endpoint_counts.values()), 8)
 
     def test_production_coordinator_forces_one_process_and_keeps_thread_count(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -43,6 +43,7 @@ class _WatermarkProxyPool:
         self.condition = threading.Condition()
         self.fresh = deque()
         self.reusable = deque()
+        self.local = {}
         self.known = set()
         self.leased = set()
         self.uses = {}
@@ -55,12 +56,17 @@ class _WatermarkProxyPool:
         self._refill(blocking=True)
         return self.snapshot()
 
-    def acquire(self, wait=PROXY_ACQUIRE_WAIT_SECONDS):
+    def acquire(self, wait=PROXY_ACQUIRE_WAIT_SECONDS, owner=None):
         deadline = time.monotonic() + max(0.0, float(wait))
         with self.condition:
             while True:
                 endpoint = None
-                if self.fresh:
+                local = self.local.get(owner) if owner is not None else None
+                if local:
+                    endpoint = local.popleft()
+                    if not local:
+                        self.local.pop(owner, None)
+                elif self.fresh:
                     endpoint = self.fresh.popleft()
                 elif self.reusable:
                     # Do not let one fast thread repeatedly take the same
@@ -68,7 +74,7 @@ class _WatermarkProxyPool:
                     # reusable exit is eligible when it is in the least-used
                     # generation; releases append at the tail for FIFO order.
                     least_uses = min(self.uses.get(value, 0)
-                                     for value in self.known)
+                                     for value in self.reusable)
                     for _index in range(len(self.reusable)):
                         candidate = self.reusable.popleft()
                         if (endpoint is None
@@ -88,15 +94,21 @@ class _WatermarkProxyPool:
                     return None
                 self.condition.wait(min(0.1, remaining))
 
-    def release(self, lease, healthy=True):
+    def release(self, lease, healthy=True, owner=None):
         endpoint = lease[0] if lease else None
         if not endpoint:
             return
         with self.condition:
             self.leased.discard(endpoint)
             if healthy and endpoint in self.known:
-                # Old proxies rotate at the tail, so reuse stays even.
-                self.reusable.append(endpoint)
+                # Match the reference worker model: a healthy exit returns to
+                # the same thread first. fastcheck keeps one requests.Session
+                # per thread and proxy, so this preserves SOCKS/TLS keep-alive
+                # instead of rebuilding both handshakes for every account.
+                if owner is not None:
+                    self.local.setdefault(owner, deque()).append(endpoint)
+                else:
+                    self.reusable.append(endpoint)
             else:
                 self.known.discard(endpoint)
                 self.uses.pop(endpoint, None)
@@ -108,9 +120,11 @@ class _WatermarkProxyPool:
 
     def snapshot(self):
         with self.condition:
+            local_available = sum(len(values) for values in self.local.values())
             return {'target': self.target, 'low_water': self.low_water,
                     'fresh': len(self.fresh), 'reusable': len(self.reusable),
-                    'available': len(self.fresh) + len(self.reusable),
+                    'local': local_available,
+                    'available': len(self.fresh) + len(self.reusable) + local_available,
                     'in_use': len(self.leased), 'known': len(self.known),
                     'refilling': self.refilling}
 
@@ -936,7 +950,8 @@ def _execute_auth_unit(directory, descriptor, stop, proxy_pool=None):
         worker_index = int(match.group(1)) if match else 0
         slot_id = slot_ids[worker_index % len(slot_ids)]
         state = {'slot': slot_id, 'proxy': None, 'identity': None, 'identity_uses': 0,
-                 'info': None, 'device_label': ''}
+                 'info': None, 'device_label': '',
+                 'proxy_owner': threading.get_ident()}
         thread_state.value = state
         return state
 
@@ -950,7 +965,12 @@ def _execute_auth_unit(directory, descriptor, stop, proxy_pool=None):
             # for a full supplier window.
             empty_since = None
             while not stop.is_set():
-                lease = proxy_pool.acquire(wait=PROXY_ACQUIRE_WAIT_SECONDS)
+                if runtime_proxy_pool:
+                    owner = state_for_thread()['proxy_owner']
+                    lease = proxy_pool.acquire(wait=PROXY_ACQUIRE_WAIT_SECONDS,
+                                               owner=owner)
+                else:
+                    lease = proxy_pool.acquire(wait=PROXY_ACQUIRE_WAIT_SECONDS)
                 if lease is not None:
                     return lease[0], lease
                 state = _proxy_pool_snapshot(proxy_pool)
@@ -1211,7 +1231,12 @@ def _execute_auth_unit(directory, descriptor, stop, proxy_pool=None):
                 if immediate_discard:
                     proxy_pool.discard(lease)
                 else:
-                    proxy_pool.release(lease, healthy=healthy_exit)
+                    if runtime_proxy_pool:
+                        proxy_pool.release(
+                            lease, healthy=healthy_exit,
+                            owner=state_for_thread()['proxy_owner'])
+                    else:
+                        proxy_pool.release(lease, healthy=healthy_exit)
             elif worker_state is not None and transport_failed:
                 # No global pool: only this worker forgets its failed endpoint.
                 # Its next retry obtains exactly one replacement directly.
