@@ -17,6 +17,24 @@ from .common import atomic_json, integer, read_json
 from .controller import Conflict
 
 
+def task_device_policy(data, *, text=False):
+    """Read optional task policy without silently coercing JSON floats or booleans."""
+    values = {}
+    for key in ('public_header_use_limit', 'device_use_limit'):
+        value = data.get(key)
+        values[key] = int(value) if text and value is not None else value
+    for key, label in (('web_secondary_auth', 'Web 二次验证'),
+                       ('detailed_error_log', '详细错误日志')):
+        value = data.get(key)
+        if text and value is not None:
+            normalized = str(value).strip().lower()
+            if normalized not in ('true', 'false'):
+                raise ValueError(f'{label}开关必须是 true 或 false')
+            value = normalized == 'true'
+        values[key] = value if value is not None else (False if key == 'detailed_error_log' else None)
+    return values
+
+
 def create_app(role, service, password=None):
     static = Path(__file__).resolve().parent / 'static'
     app = Flask(__name__, static_folder=str(static), static_url_path='/static')
@@ -179,7 +197,8 @@ def create_app(role, service, password=None):
                                                   str(enqueue) == 'true',
                                                   float(data.get('timeout') or 25),
                                                   int(data.get('retries') if data.get('retries') is not None else 2),
-                                                  item_timeout=float(data.get('item_timeout') or 40))
+                                                  item_timeout=float(data.get('item_timeout') or 40),
+                                                  **task_device_policy(data))
             return jsonify(id=job_id), 202
 
         @app.post('/api/jobs/stream')
@@ -202,7 +221,8 @@ def create_app(role, service, password=None):
             item_timeout = float(request.args.get('item_timeout') or 40)
             job_id = service.create_job(name or '未命名任务', request.stream, unit_rows,
                                         mode, enqueue == 'true', timeout, retries,
-                                        item_timeout=item_timeout)
+                                        item_timeout=item_timeout,
+                                        **task_device_policy(request.args, text=True))
             return jsonify(id=job_id, bytes=request.content_length), 202
 
         @app.post('/api/jobs')
@@ -220,7 +240,8 @@ def create_app(role, service, password=None):
             item_timeout = float(request.form.get('item_timeout') or 40)
             job_id = service.create_job(request.form.get('name') or uploaded.filename, uploaded.stream,
                                         unit_rows, mode, enqueue == 'true', timeout, retries,
-                                        item_timeout=item_timeout)
+                                        item_timeout=item_timeout,
+                                        **task_device_policy(request.form, text=True))
             return jsonify(id=job_id), 202
 
         @app.post('/api/demo')
@@ -250,6 +271,9 @@ def create_app(role, service, password=None):
             offset = int(request.args.get('offset', 0))
             limit = int(request.args.get('limit', 100))
             category = request.args.get('category', 'all')
+            account = str(request.args.get('account') or '').strip()
+            if account:
+                return jsonify(service.search_account(job_id, account, limit))
             return jsonify(service.read_rows(job_id, offset, limit, category))
 
         @app.get('/api/jobs/<job_id>/results')
