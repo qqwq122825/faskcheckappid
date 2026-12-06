@@ -9,6 +9,7 @@ Protocol reference: SideStore/apple-private-apis, remote_anisette_v3.rs.
 import base64
 from contextlib import contextmanager
 import ctypes
+import sys
 from ctypes import wintypes
 from datetime import datetime, timezone
 import hashlib
@@ -160,6 +161,97 @@ class StateStore:
         finally:
             if temporary is not None and temporary.exists():
                 temporary.unlink()
+
+
+_LOCAL_FRAMEWORKS = (
+    '/System/Library/Frameworks/Foundation.framework/Foundation',
+    '/System/Library/PrivateFrameworks/AOSKit.framework/AOSKit',
+    '/System/Library/PrivateFrameworks/AuthKit.framework/AuthKit',
+)
+
+
+def local_headers():
+    """Generate Anisette headers in-process with macOS AOSKit/AuthKit.
+
+    This path opens no TCP listener and makes no request to an Anisette server.
+    It represents the current Mac identity, so callers must not treat repeated
+    calls as independent virtual device slots.
+    """
+    if sys.platform != 'darwin':
+        raise AnisetteError('local_platform')
+    try:
+        for framework in _LOCAL_FRAMEWORKS:
+            ctypes.CDLL(framework)
+        objc = ctypes.CDLL('/usr/lib/libobjc.A.dylib')
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        address = ctypes.cast(objc.objc_msgSend, ctypes.c_void_p).value
+        send_id0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(address)
+        send_id1 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                    ctypes.c_void_p)(address)
+        send_carg = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                     ctypes.c_char_p)(address)
+        send_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(address)
+
+        def cls(name):
+            value = objc.objc_getClass(name.encode('ascii'))
+            if not value:
+                raise ValueError('missing_class')
+            return value
+
+        def sel(name):
+            return objc.sel_registerName(name.encode('ascii'))
+
+        def ns(value):
+            return send_carg(cls('NSString'), sel('stringWithUTF8String:'), value.encode('utf-8'))
+
+        def text(value):
+            if not value:
+                raise ValueError('nil_string')
+            raw = send_cstr(value, sel('UTF8String'))
+            if not raw:
+                raise ValueError('nil_utf8')
+            result = raw.decode('utf-8')
+            if not result or '\r' in result or '\n' in result:
+                raise ValueError('invalid_string')
+            return result
+
+        def get(target, name):
+            return send_id0(target, sel(name))
+
+        def get_arg(target, name, value):
+            return send_id1(target, sel(name), value)
+
+        values = get_arg(cls('AOSUtilities'), 'retrieveOTPHeadersForDSID:', ns('-2'))
+        if not values:
+            raise ValueError('nil_headers')
+        device = get(cls('AKDevice'), 'currentDevice')
+        headers = {
+            'X-Apple-I-MD': text(get_arg(values, 'valueForKey:', ns('X-Apple-MD'))),
+            'X-Apple-I-MD-M': text(get_arg(values, 'valueForKey:', ns('X-Apple-MD-M'))),
+            'X-Apple-I-MD-RINFO': '17106176',
+            'X-Apple-I-MD-LU': text(get(device, 'localUserUUID')),
+            'X-Apple-I-SRL-NO': text(get(cls('AOSUtilities'), 'machineSerialNumber')),
+            'X-Apple-Locale': text(get(get(device, 'locale'), 'localeIdentifier')),
+            'X-Mme-Client-Info': text(get(device, 'serverFriendlyDescription')),
+            'X-Mme-Device-Id': text(get(device, 'uniqueDeviceIdentifier')),
+            'X-Apple-I-Client-Time': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'X-Apple-I-TimeZone': 'UTC',
+            'User-Agent': 'akd/1.0 CFNetwork/808.1.4',
+            'Content-Type': 'text/x-xml-plist',
+            '_fastcheck_v3_origin': 'native://macos-aoskit',
+        }
+        required = ('X-Apple-I-MD', 'X-Apple-I-MD-M', 'X-Apple-I-MD-RINFO',
+                    'X-Apple-I-MD-LU', 'X-Mme-Client-Info', 'X-Mme-Device-Id')
+        if not all(headers.get(key) for key in required):
+            raise ValueError('incomplete_headers')
+        return headers
+    except AnisetteError:
+        raise
+    except Exception as exc:
+        raise AnisetteError('local_headers', code=type(exc).__name__) from None
 
 
 class Client:
