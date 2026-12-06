@@ -158,6 +158,29 @@ class ControllerTests(unittest.TestCase):
             time.sleep(.01)
         self.fail('preparation did not finish')
 
+    def test_idmsa_job_persists_protocol_and_dispatches_without_secondary_probe(self):
+        job = self.service.create_job(
+            'web', io.BytesIO(b'owned@example.invalid----secret\n' * 50), 50,
+            enqueue=True, auth_protocol='idmsa')
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            saved = next(item for item in self.service.snapshot()['jobs'] if item['id'] == job)
+            if saved['status'] == 'running':
+                break
+            time.sleep(.01)
+        else:
+            self.fail('IDMSA job did not start')
+        self.assertEqual(saved['auth_protocol'], 'idmsa')
+        unit = self.service.lease(self.node['id'], 'test-session')
+        self.assertEqual(unit['auth_protocol'], 'idmsa')
+        self.assertFalse(unit['_web_secondary_auth'])
+
+    def test_auth_protocol_rejects_unknown_value(self):
+        with self.assertRaisesRegex(ValueError, 'GSA 或 IDMSA Web'):
+            self.service.create_job(
+                'bad', io.BytesIO(b'owned@example.invalid----secret\n' * 50), 50,
+                auth_protocol='unknown')
+
     def output(self, unit):
         value = b''.join((json.dumps({'row': n, 'status': 'valid',
                                      'sha256': hashlib.sha256(b'hello').hexdigest(), 'bytes': 5},

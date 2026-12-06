@@ -169,7 +169,8 @@ def create_app(role, service, password=None):
                                                   unit_rows, data.get('mode') or 'auth',
                                                   str(enqueue) == 'true',
                                                   float(data.get('timeout') or 20),
-                                                  int(data.get('retries') or 0))
+                                                  int(data.get('retries') or 0),
+                                                  auth_protocol=data.get('auth_protocol') or 'gsa')
             return jsonify(id=job_id), 202
 
         @app.post('/api/jobs/stream')
@@ -189,8 +190,10 @@ def create_app(role, service, password=None):
             mode = request.args.get('mode', 'auth')
             timeout = float(request.args.get('timeout') or 20)
             retries = int(request.args.get('retries') or 0)
+            auth_protocol = request.args.get('auth_protocol', 'gsa')
             job_id = service.create_job(name or '未命名任务', request.stream, unit_rows,
-                                        mode, enqueue == 'true', timeout, retries)
+                                        mode, enqueue == 'true', timeout, retries,
+                                        auth_protocol=auth_protocol)
             return jsonify(id=job_id, bytes=request.content_length), 202
 
         @app.post('/api/jobs')
@@ -205,8 +208,10 @@ def create_app(role, service, password=None):
             mode = request.form.get('mode', 'auth')
             timeout = float(request.form.get('timeout') or 20)
             retries = int(request.form.get('retries') or 0)
+            auth_protocol = request.form.get('auth_protocol', 'gsa')
             job_id = service.create_job(request.form.get('name') or uploaded.filename, uploaded.stream,
-                                        unit_rows, mode, enqueue == 'true', timeout, retries)
+                                        unit_rows, mode, enqueue == 'true', timeout, retries,
+                                        auth_protocol=auth_protocol)
             return jsonify(id=job_id), 202
 
         @app.post('/api/demo')

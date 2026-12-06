@@ -270,6 +270,40 @@ class RepairAuthProbeTests(unittest.TestCase):
             self.assertEqual(record['status'], 'need_2fa')
             self.assertNotIn('web_status', record)
 
+    def test_executor_runs_idmsa_as_primary_without_device_pool(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'input.part').write_text(
+                'owned@example.invalid----secret\n', encoding='utf-8')
+            descriptor = {
+                'rows': 1, 'first_row': 1, 'threads': 1,
+                'auth_protocol': 'idmsa', 'timeout': 5, 'retries': 0,
+            }
+
+            def web_check(_email, _password, _proxy, **kwargs):
+                self.assertEqual(kwargs['retries'], 0)
+                kwargs['trace']({'stage': 'complete', 'http': 409,
+                                 'auth_type': 'hsa2', 'service_error_codes': []})
+                return {'status': 'need_2fa', 'stage': 'complete',
+                        'detail': '需要二次验证'}
+
+            with patch('clusterlab.executor._load_fastcheck', return_value=(
+                    FakePool, AssertionError('GSA must not run'),
+                    lambda result: result['status'])), \
+                 patch('fastcheck.protocols.idmsa.check', side_effect=web_check), \
+                 patch('clusterlab.executor._bump_usage') as bump:
+                _execute_auth_unit(root, descriptor, threading.Event())
+
+            record = json.loads((root / 'results.jsonl').read_text('utf-8'))
+            self.assertEqual(record['status'], 'need_2fa')
+            self.assertEqual(record['protocol'], 'IDMSA Web')
+            self.assertEqual(record['stage'], 'complete')
+            self.assertEqual(record['http'], 409)
+            self.assertEqual(record['code'], 'authType=hsa2')
+            self.assertEqual(record['web_auth_type'], 'hsa2')
+            self.assertNotIn('device', record)
+            bump.assert_not_called()
+
     def test_executor_discards_failed_web_exit_and_acquires_a_new_one(self):
         class ProxyPool:
             def __init__(self):

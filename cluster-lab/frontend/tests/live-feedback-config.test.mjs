@@ -226,12 +226,16 @@ test('GSA result categories expose invalid and locked business states', () => {
   assert.match(feedback, /categories\.value\.unknown/)
 })
 
-test('Task creation and detail use GSA only', () => {
+test('Task creation and detail expose GSA and primary IDMSA Web', () => {
   const dialog = source('src/components/CreateTaskDialog.vue')
   const detail = source('src/views/JobDetail.vue')
   assert.doesNotMatch(dialog, /dualRecheck|dual_recheck|双协议|网页复检/)
   assert.doesNotMatch(detail, /dual_recheck|双协议|网页复检|GSA \+ /)
-  assert.match(detail, /job\.mode === 'auth'"> · GSA/)
+  assert.match(dialog, /authProtocol = ref(?:<[^>]+>)?\('gsa'\)/)
+  assert.match(dialog, /value="gsa">GSA（设备协议）/)
+  assert.match(dialog, /value="idmsa">IDMSA Web/)
+  assert.match(dialog, /auth_protocol: authProtocol\.value/)
+  assert.match(detail, /job\.auth_protocol === 'idmsa' \? 'IDMSA Web' : 'GSA'/)
 })
 
 test('Result list keeps one result-code column without web recheck fields', () => {

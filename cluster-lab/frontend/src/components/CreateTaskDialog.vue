@@ -6,6 +6,7 @@ import { api, busy, createTaskOpen, refresh, session, state } from '../composabl
 const router = useRouter()
 const name = ref(''), unitRows = ref(10000), file = ref<File>(), error = ref('')
 const files = ref<any[]>([]), chosen = ref(''), mode = ref<'new' | 'reuse'>('new')
+const authProtocol = ref<'gsa' | 'idmsa'>('gsa')
 const timeout = ref(20), retries = ref(0)
 const uploadPercent = ref<number | null>(null)
 const maxUnitRows = computed(() => state.value?.settings?.max_unit_rows || 10000)
@@ -13,7 +14,7 @@ watch(createTaskOpen, open => {
   if (open) {
     error.value = ''; file.value = undefined; name.value = ''
     unitRows.value = Math.min(10000, maxUnitRows.value)
-    timeout.value = 20; retries.value = 0
+    timeout.value = 20; retries.value = 0; authProtocol.value = 'gsa'
     uploadPercent.value = null
     chosen.value = ''; mode.value = 'new'
     loadFiles()
@@ -37,7 +38,8 @@ function sizeText(bytes: number) {
 }
 function uploadStream(selected: File): Promise<any> {
   const query = new URLSearchParams({ name: name.value.trim() || selected.name,
-    unit_rows: String(unitRows.value), mode: 'auth', timeout: String(timeout.value),
+    unit_rows: String(unitRows.value), mode: 'auth', auth_protocol: authProtocol.value,
+    timeout: String(timeout.value),
     retries: String(retries.value),
     enqueue: 'true' })
   return new Promise((resolve, reject) => {
@@ -68,7 +70,8 @@ async function submit() {
     busy.value = true
     try {
       await api('/api/jobs/from-file', { source: chosen.value, name: name.value.trim(),
-                                         unit_rows: unitRows.value, mode: 'auth', enqueue: 'true',
+                                         unit_rows: unitRows.value, mode: 'auth',
+                                         auth_protocol: authProtocol.value, enqueue: 'true',
                                          timeout: timeout.value, retries: retries.value }, 'POST')
       createTaskOpen.value = false
       await refresh()
@@ -116,6 +119,14 @@ async function submit() {
         </el-upload>
       </el-form-item>
       <el-form-item label="任务名称（可选）"><el-input v-model="name" placeholder="不填写则使用上传的文件名；重名会自动加 -2、-3" maxlength="120" :disabled="busy" /></el-form-item>
+      <el-form-item label="验证协议">
+        <el-radio-group v-model="authProtocol" :disabled="busy">
+          <el-radio-button value="gsa">GSA（设备协议）</el-radio-button>
+          <el-radio-button value="idmsa">IDMSA Web</el-radio-button>
+        </el-radio-group>
+        <span class="field-note" v-if="authProtocol === 'gsa'">GSA 使用 Anisette 和节点设备池；开启 Web 二次验证时仅对 au=repair 追加 IDMSA 检查。</span>
+        <span class="field-note" v-else>IDMSA Web 使用网页 SRP，cookie 与 scnt 按账号隔离，不使用 Anisette 或设备池。</span>
+      </el-form-item>
       <el-form-item label="单条请求超时 / 秒">
         <el-input-number v-model="timeout" :min="5" :max="120" :step="5" :precision="0" :disabled="busy" />
         <span class="field-note">单条记录的一次网络请求最多等待时间。</span>

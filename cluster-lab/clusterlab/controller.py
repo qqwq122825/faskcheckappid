@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS jobs (
  reported_rows INTEGER NOT NULL DEFAULT 0,
  traffic_bytes INTEGER NOT NULL DEFAULT 0,
  req_timeout REAL NOT NULL DEFAULT 20, req_retries INTEGER NOT NULL DEFAULT 0,
+ auth_protocol TEXT NOT NULL DEFAULT 'gsa',
  device_capacity INTEGER NOT NULL DEFAULT 30,
  dual_recheck INTEGER NOT NULL DEFAULT 0
 );
@@ -309,6 +310,8 @@ class Controller:
                     default = '20' if name == 'req_timeout' else ('30' if name == 'device_capacity' else '0')
                     column_type = 'REAL' if name == 'req_timeout' else 'INTEGER'
                     db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {column_type} NOT NULL DEFAULT {default}')
+            if 'auth_protocol' not in job_columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN auth_protocol TEXT NOT NULL DEFAULT 'gsa'")
             for name, definition in {'telemetry_json': "TEXT NOT NULL DEFAULT '{}'",
                                      'device_request': 'INTEGER NOT NULL DEFAULT 0',
                                      'stop_version': 'INTEGER NOT NULL DEFAULT 0',
@@ -588,12 +591,16 @@ class Controller:
         return value, count
 
     def create_job(self, name, stream, unit_rows=500, mode='auth', enqueue=False,
-                   timeout=20.0, retries=0, device_capacity=30, dual_recheck=False):
+                   timeout=20.0, retries=0, device_capacity=30, dual_recheck=False,
+                   auth_protocol='gsa'):
         integer(unit_rows, '每包记录数', 50, self.settings()['max_unit_rows'])
         if type(enqueue) is not bool:
             raise ValueError('加入队列选项无效')
         if mode not in ('digest', 'simulate', 'auth'):
             raise ValueError('执行模式应为 digest / simulate / auth')
+        auth_protocol = str(auth_protocol or 'gsa').strip().casefold()
+        if auth_protocol not in ('gsa', 'idmsa'):
+            raise ValueError('验证协议应为 GSA 或 IDMSA Web')
         timeout, retries = self._check_exec(timeout, retries)
         # 兼容旧调用参数，但任务不再决定节点设备数量。
         _ = device_capacity
@@ -610,10 +617,10 @@ class Controller:
             raise ValueError('文件为空')
         now = time.time()
         with self.db.transaction() as db:
-            db.execute('INSERT INTO jobs(id,name,status,created,updated,source,bytes,unit_rows,mode,queued_at,req_timeout,req_retries,device_capacity,dual_recheck) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO jobs(id,name,status,created,updated,source,bytes,unit_rows,mode,queued_at,req_timeout,req_retries,device_capacity,dual_recheck,auth_protocol) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (job_id, str(name).strip()[:120] or '未命名任务', 'preparing', now, now,
                         str(target), target.stat().st_size, unit_rows, mode, now if enqueue else None,
-                        timeout, retries, device_capacity, 0))
+                        timeout, retries, device_capacity, 0, auth_protocol))
             event(db, 'job_uploaded', '输入文件已保存，正在后台准备工作包', job_id=job_id)
         self.preparer.submit(self.prepare, job_id)
         return job_id
@@ -1046,11 +1053,14 @@ class Controller:
 
     def create_job_from_file(self, source, name, unit_rows=10000, mode='auth', enqueue=False,
                              timeout=20.0, retries=0, device_capacity=30,
-                             dual_recheck=False):
+                             dual_recheck=False, auth_protocol='gsa'):
         """复用已上传的源文件创建任务，不再接收文件内容。"""
         integer(unit_rows, '每包记录数', 50, self.settings()['max_unit_rows'])
         if mode not in ('digest', 'simulate', 'auth'):
             raise ValueError('执行模式应为 digest / simulate / auth')
+        auth_protocol = str(auth_protocol or 'gsa').strip().casefold()
+        if auth_protocol not in ('gsa', 'idmsa'):
+            raise ValueError('验证协议应为 GSA 或 IDMSA Web')
         timeout, retries = self._check_exec(timeout, retries)
         # 兼容旧调用参数，但任务不再决定节点设备数量。
         _ = device_capacity
@@ -1066,11 +1076,11 @@ class Controller:
         job_id = uuid.uuid4().hex
         now = time.time()
         with self.db.transaction() as db:
-            db.execute('INSERT INTO jobs(id,name,status,created,updated,source,bytes,unit_rows,mode,queued_at,req_timeout,req_retries,device_capacity,dual_recheck) '
-                       'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO jobs(id,name,status,created,updated,source,bytes,unit_rows,mode,queued_at,req_timeout,req_retries,device_capacity,dual_recheck,auth_protocol) '
+                       'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (job_id, str(name).strip()[:120] or path.name, 'preparing', now, now,
                         str(path), path.stat().st_size, unit_rows, mode, now if enqueue else None,
-                        timeout, retries, device_capacity, 0))
+                        timeout, retries, device_capacity, 0, auth_protocol))
             event(db, 'job_uploaded', '复用已有输入文件，正在后台准备工作包', job_id=job_id)
         self.preparer.submit(self.prepare, job_id)
         return job_id
@@ -1471,7 +1481,7 @@ class Controller:
             # process/thread ceiling and recreate the old overload bug.
             if not node['enabled'] or active >= 1:
                 return None
-            unit = db.execute("SELECT u.*,j.mode,j.req_timeout,j.req_retries FROM units u JOIN jobs j ON j.id=u.job_id WHERE u.status='pending' AND j.id=(SELECT id FROM jobs WHERE status='running' ORDER BY queued_at,created,id LIMIT 1) ORDER BY u.seq LIMIT 1").fetchone()
+            unit = db.execute("SELECT u.*,j.mode,j.req_timeout,j.req_retries,j.auth_protocol FROM units u JOIN jobs j ON j.id=u.job_id WHERE u.status='pending' AND j.id=(SELECT id FROM jobs WHERE status='running' ORDER BY queued_at,created,id LIMIT 1) ORDER BY u.seq LIMIT 1").fetchone()
             if not unit:
                 return None
             # A manually retried package must not inherit rows accepted under
@@ -1487,6 +1497,7 @@ class Controller:
                        'retries': unit['req_retries'] if 'req_retries' in unit.keys() else 0,
                        'first_row': unit['first_row'], 'rows': unit['rows'],
                        'checksum': unit['checksum'], 'token': token, 'mode': unit['mode'],
+                       'auth_protocol': unit['auth_protocol'] if 'auth_protocol' in unit.keys() else 'gsa',
                        'bytes': max(0, int(unit['byte_end']) - int(unit['byte_start'])),
                        'processes': min(node['desired_processes'], node['max_processes'] or 1,
                                         unit['rows']),
@@ -1502,7 +1513,8 @@ class Controller:
                                proxy_pool_size=int(settings.get('proxy_pool_size') or 1000),
                                origin=settings.get('origin', 'https://new.ani.sidestore.io'),
                                _proxy_debug=bool(settings.get('proxy_debug')),
-                               _web_secondary_auth=bool(settings.get('web_secondary_auth')))
+                               _web_secondary_auth=(bool(settings.get('web_secondary_auth'))
+                                                    and payload['auth_protocol'] == 'gsa'))
             return payload
 
     def unit_for_node(self, node_id, unit_id, token):
@@ -1657,7 +1669,7 @@ class Controller:
                 "SELECT id FROM jobs WHERE status IN ('running','paused') "
                 "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, queued_at, created, id LIMIT 1").fetchone()
             for row in db.execute("SELECT * FROM jobs ORDER BY CASE WHEN status IN ('running','paused') THEN 0 WHEN status='queued' OR (status='preparing' AND queued_at IS NOT NULL) THEN 1 ELSE 2 END,CASE WHEN status IN ('queued','running','paused') OR (status='preparing' AND queued_at IS NOT NULL) THEN queued_at END,created DESC,id LIMIT 50"):
-                value = {k: row[k] for k in ('id', 'name', 'status', 'created', 'updated', 'bytes', 'rows', 'unit_rows', 'mode', 'error', 'queued_at', 'traffic_bytes')}
+                value = {k: row[k] for k in ('id', 'name', 'status', 'created', 'updated', 'bytes', 'rows', 'unit_rows', 'mode', 'auth_protocol', 'error', 'queued_at', 'traffic_bytes')}
                 value['queue_position'] = (db.execute(f'SELECT COUNT(*) FROM jobs WHERE {queue_filter} AND (queued_at<? OR (queued_at=? AND id<=?))', (row['queued_at'], row['queued_at'], row['id'])).fetchone()[0]
                                            if row['status'] in ('queued', 'preparing') and row['queued_at'] is not None else None)
                 groups = db.execute('SELECT status,COUNT(*) AS n,SUM(rows) AS rows FROM units WHERE job_id=? GROUP BY status', (row['id'],)).fetchall()

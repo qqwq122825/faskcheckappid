@@ -582,14 +582,16 @@ class Node:
         (directory / 'done.json').unlink(missing_ok=True)
         (directory / 'progress.json').unlink(missing_ok=True)
         (directory / 'report-state.json').unlink(missing_ok=True)
-        # 认证模式需要本地设备目录；节点自己决定路径，不接受总控指定。
+        # GSA 需要本地设备池；IDMSA Web 是每账号独立 SRP/cookie 会话，
+        # 不使用 Anisette 和设备身份。
         if descriptor.get('mode') == 'auth':
-            descriptor.setdefault('device_root', str(private_dir(self.root / 'device-pool')))
             descriptor.setdefault('timeout', 20)
             descriptor.setdefault('retries', 0)
             descriptor.setdefault('proxy_ttl', self.proxy_ttl)
             descriptor.setdefault('proxy_pool_size', self.proxy_pool_size)
-            self._prepare_auth_devices(descriptor)
+            if str(descriptor.get('auth_protocol') or 'gsa').casefold() == 'gsa':
+                descriptor.setdefault('device_root', str(private_dir(self.root / 'device-pool')))
+                self._prepare_auth_devices(descriptor)
         atomic_json(directory / 'manifest.json', descriptor)
         stop = self.context.Event()
         process = self.context.Process(target=execute_unit_group,
