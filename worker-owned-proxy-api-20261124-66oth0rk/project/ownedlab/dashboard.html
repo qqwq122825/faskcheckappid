@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SOCKS5 · 线程 CPU 测试</title>
+<style>
+*{box-sizing:border-box}body{font:15px system-ui;background:#f4f7fa;color:#183047;max-width:1120px;margin:32px auto;padding:0 20px}h1{font-size:29px;margin-bottom:8px}h2{font-size:19px;margin-top:0}section{background:white;border:1px solid #dce4ed;border-radius:14px;padding:24px;margin:20px 0}.hint{color:#526a80;line-height:1.7}.controls{display:flex;gap:20px;flex-wrap:wrap}label{display:grid;gap:8px;font-weight:600}input{font:inherit;padding:10px;width:180px;border:1px solid #b8c8d8;border-radius:7px}input[type=password]{width:100%;min-width:260px}.api{margin-top:20px;max-width:760px}button{font:inherit;padding:11px 22px;border:0;border-radius:8px;background:#1868c4;color:white;cursor:pointer}button.secondary{background:#e4ebf3;color:#183047}button:disabled{opacity:.5;cursor:not-allowed}.buttons{display:flex;gap:12px;margin-top:20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px}.card{background:#f4f7fb;border-radius:10px;padding:18px}.value{font-size:29px;font-weight:700;margin-top:8px}.primary{background:#eaf4ff;color:#13579d}.sub{font-size:12px;color:#64778a;margin-top:6px}progress{width:100%;height:16px}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:10px;border-bottom:1px solid #e5ebf1;font-size:14px}#message{color:#a73a28;min-height:22px}#report{overflow-wrap:anywhere}.tablewrap{overflow:auto}small{font-weight:400;color:#64778a}
+</style></head><body>
+<h1>SOCKS5 · 线程 CPU 测试</h1><p class="hint">启动前一次批量提取 num=线程数 → 整批发布 IP 快照 → 再启动工作线程直接选 IP。选 IP 不排队、不领取归还，各线程连接独立。</p>
+<section><h2>测试参数</h2><form id="parameters"><div class="controls">
+<label>工作线程数<input id="workers" type="number" min="1" max="1000" step="1" value="4" required></label>
+<label>启动批量提取数（自动）<input id="pool_size" type="number" min="1" step="1" value="4" readonly></label>
+<label>后台整批刷新间隔（秒）<input id="pool_refresh_interval" type="number" min="0.05" max="300" step="0.05" value="30" required></label>
+<label>批量准备超时（秒）<input id="pool_warmup_timeout" type="number" min="0.1" max="120" step="0.1" value="30" required></label>
+<label>每阶段 I/O 超时（秒）<input id="timeout" type="number" min="0.1" max="30" step="0.1" value="8" required></label>
+<label>CPU 采样间隔（毫秒）<input id="sample_ms" type="number" min="100" max="2000" step="100" value="200" required></label>
+</div><label class="api">代理提取 API <small id="configured">正在读取配置…</small><input id="api_url" type="password" placeholder="留空沿用已保存的 API；填写新地址后开始测试即保存" autocomplete="off"></label>
+<p class="hint">目标固定为 https://www.baidu.com/。启动时补池线程只发 1 次请求：num=N。批量准备完再启动工作线程，线程内部不等池、不请求 API，只读选 IP，可复用。移除固定池容量上限；实际返回多少就入池。供应商可能限制单次条数或返回不足，页面会展示请求数 / 实得数，不暗中退回逐条请求。物理内存和供应商容量仍有限。后台刷新每次也是整批提取，会消耗相应额度。API 只保存在本机，不回显凭据。</p>
+<div class="buttons"><button id="start" type="submit">开始代理测试</button><button id="stop" type="button" class="secondary" disabled>停止测试</button></div><p id="message" role="status"></p></form></section>
+<section><h2>实时运行状态 <small id="phase">未运行</small></h2><div class="grid">
+<div class="card primary"><div>当前程序 CPU</div><div class="value" id="cpu-current">—</div><div class="sub">最近一个采样区间 · 单核口径</div></div>
+<div class="card"><div>本轮平均 CPU</div><div class="value" id="cpu-average">—</div></div>
+<div class="card"><div>本轮采样峰值 CPU</div><div class="value" id="cpu-peak">—</div></div>
+<div class="card"><div>批量请求数 / 实得条目</div><div class="value" id="supplier-queue">0 / 0</div></div>
+<div class="card"><div>提取 API 请求 / 失败</div><div class="value" id="pool-fetches">0 / 0</div></div>
+<div class="card"><div>完成 / 总数</div><div class="value" id="completed">0 / 0</div></div>
+<div class="card"><div>成功 / 失败 / 已取消</div><div class="value" id="results">0 / 0 / 0</div></div>
+<div class="card"><div>耗时</div><div class="value" id="elapsed">0 秒</div></div>
+</div><p><progress id="progress" max="1" value="0"></progress></p>
+<p class="hint">100% = 占满一个核心，不是整机 CPU。显示的是此 Python 进程（含网页控制服务）的占用，不是每个线程各自的占用。页面每 200 毫秒刷新；测试结束后“当前”停止显示，平均与峰值保留。停止为协作取消，已开始的 I/O 可能等待到超时。</p><p id="pool-error" class="hint"></p><p id="report" class="hint"></p></section>
+<section><h2>最近完成的线程 <small>最多 20 条；完整结果保存在报告中</small></h2><div class="tablewrap"><table><thead><tr><th>线程</th><th>结果</th><th>HTTP</th><th>总耗时 / 选 IP</th><th>错误 / 阶段</th></tr></thead><tbody id="rows"></tbody></table></div></section>
+<script>
+const token='__TOKEN__', $=id=>document.getElementById(id);
+let active=false;
+const phaseNames={idle:'未运行',starting:'启动中',warming_pool:'批量准备 IP（工作线程未启动）',running:'运行中',stopping:'停止中',completed:'已完成',stopped:'已停止',failed:'运行失败'};
+const percent=x=>typeof x==='number'?x.toFixed(2)+'%':'—';
+async function action(path,body={}){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Lab-Token':token},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw Error(d.error||r.status);return d}
+$('workers').oninput=()=>{$('pool_size').value=$('workers').value};
+$('parameters').onsubmit=async e=>{e.preventDefault();if(active)return;$('pool_size').value=$('workers').value;$('start').disabled=true;try{$('message').textContent='';await action('/api/run',{workers:Number($('workers').value),timeout:Number($('timeout').value),sample_interval:Number($('sample_ms').value)/1000,pool_size:0,pool_refresh_interval:Number($('pool_refresh_interval').value),pool_warmup_timeout:Number($('pool_warmup_timeout').value),api_url:$('api_url').value});$('api_url').value='';await refresh()}catch(e){$('message').textContent=e.message;$('start').disabled=active}};
+$('stop').onclick=async()=>{try{await action('/api/stop');await refresh()}catch(e){$('message').textContent=e.message}};
+async function refresh(){try{const r=await fetch('/api/status');if(!r.ok)throw Error(r.status);const d=await r.json();active=['starting','warming_pool','running','stopping'].includes(d.phase);$('phase').textContent=phaseNames[d.phase]||d.phase;$('configured').textContent=d.proxy_configured?'已保存配置；留空即可直接使用':'尚未配置，请填写 API';$('cpu-current').textContent=percent(d.current_cpu_percent_one_core);$('cpu-average').textContent=percent(d.average_cpu_percent_one_core);$('cpu-peak').textContent=percent(d.peak_sample_cpu_percent_one_core);$('supplier-queue').textContent=`${d.pool_requested_count||0} / ${d.pool_entries||0}`;$('pool-fetches').textContent=`${d.supplier_requests||0} / ${d.pool_fetch_errors||0}`;$('completed').textContent=`${d.completed||0} / ${d.total||0}`;$('results').textContent=`${d.ok||0} / ${d.failed||0} / ${d.cancelled||0}`;$('elapsed').textContent=`${d.elapsed_seconds||0} 秒`;$('progress').value=d.total?(d.completed||0)/d.total:0;$('pool-error').textContent=d.pool_last_error?'批量提取错误（不回退为逐个请求）：'+d.pool_last_error:'';$('report').textContent=d.report_path?'报告：'+d.report_path:'';$('start').disabled=active;$('stop').disabled=!active;for(const id of ['workers','pool_refresh_interval','pool_warmup_timeout','timeout','sample_ms','api_url'])$(id).disabled=active;$('rows').replaceChildren();for(const row of (d.rows||[])){const tr=document.createElement('tr');for(const value of [row.worker_id,row.ok?'成功':row.stage==='cancelled'?'已取消':'失败',row.http_status??'—',row.wall_seconds+' 秒 / '+((row.pool_read_seconds||0)*1e6).toFixed(1)+' μs',row.error||row.stage]){const td=document.createElement('td');td.textContent=value;tr.append(td)}$('rows').append(tr)}if(d.error)$('message').textContent=d.error;else if(d.pool_shortfall>0&&d.pool_entries>0)$('message').textContent='供应商返回不足：请求 '+d.pool_requested_count+' 条，实际 '+d.pool_entries+' 条；工作线程复用已返回条目，未逐条补齐'}catch(e){$('message').textContent='本地服务未连接，请确认已启动 RUN.command'}}
+(async function poll(){await refresh();setTimeout(poll,200)})();
+</script></body></html>
